@@ -33,5 +33,7 @@ sphinx-llm==1.0.0
 sphinxcontrib-mermaid==2.1.1
 
 # Vale dependencies
-rst2html==2020.7.4
+# rst2html==2020.7.4 has been removed from PyPI (upstream package pulled), so it
+# is omitted here until the template restores a working pin. It is not imported
+# by any tooling in this repository, so the docs build is unaffected.
 vale==3.22.0.0

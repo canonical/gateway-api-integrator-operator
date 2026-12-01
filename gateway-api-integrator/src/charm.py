@@ -529,12 +529,17 @@ class GatewayAPICharm(CharmBase):
         if gateway_address is None:
             return
 
+        accepted_listeners: dict[int, list[str]] = {}
+        for listener in charm_state.relation_l4_listeners:
+            accepted_listeners.setdefault(listener.relation_id, []).append(listener.name)
+
         self._gateway_route_provider.publish_provider_data(
             gateway_name=gateway_resource_information.gateway_name,
             gateway_model=self.model.name,
             https_mode=https_mode,
             gateway_address=gateway_address,
             hsts_max_age=(charm_state.hsts_max_age if https_mode == HttpsMode.ENFORCED else None),
+            l4_listeners=accepted_listeners,
         )
 
     def _update_dns_record_relation(

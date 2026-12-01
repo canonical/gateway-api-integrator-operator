@@ -51,6 +51,23 @@ HTTP hostnames are served on the shared HTTP and HTTPS listeners. They follow th
 `enforce-https` and `hsts-max-age` options like the hostnames of related applications, and are
 published to the `dns-record` relation.
 
+## Request listeners over `gateway-route`
+
+A related application can also ask for dedicated TCP, TLS or UDP listeners, instead of having
+them configured by hand. The `gateway-route` requirer publishes `l4_listeners` in its
+application databag, for example `ingress-configurator` with its `l4-routes` option. For each
+accepted entry the charm adds a listener named `{protocol}-{port}` to the `Gateway`, requests a
+certificate for the `hostname` of `tls-terminate` entries, and publishes the accepted listener
+names back in its own `l4_listeners`. The requirer then creates the `TCPRoute` or `UDPRoute`
+attached to that listener.
+
+An entry is rejected, and left out of the published list, when its port is a reserved HTTP(S)
+port, or when a route of the `extra-routes` option or a requirer with a lower relation ID
+already uses the same protocol family and port. Rejected entries are logged.
+
+The listeners are created only in `gateway-route` mode. Relations that request only L4 listeners
+do not need a hostname and don't trigger an IP address certificate request.
+
 ## Use an existing TLS secret
 
 To serve the certificates from a source other than the `certificates` relation, for example

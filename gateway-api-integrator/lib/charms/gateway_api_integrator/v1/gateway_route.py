@@ -12,6 +12,13 @@ so the requirer can reference the correct Gateway resource.
 With the v1 interface, the requirer is expected to create and manage
 its own HTTP/TCP/UDP route resources referencing the provider's Gateway.
 
+A requirer that needs a TCP, TLS (terminated at the gateway) or UDP service lists the
+listeners it needs in `l4_listeners`. The provider creates a listener named
+`{protocol}-{port}` for each accepted entry and reports the accepted names back in its
+own `l4_listeners`. The requirer then creates a TCPRoute or UDPRoute using the listener
+name as `sectionName`. An entry missing from the provider data was rejected, e.g. because
+the port is already in use.
+
 ## Getting Started
 
 Fetch the library:
@@ -119,7 +126,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 3
+LIBPATCH = 4
 
 logger = logging.getLogger(__name__)
 GATEWAY_ROUTE_RELATION_NAME = "gateway-route"
@@ -160,16 +167,66 @@ class HttpsMode(StrEnum):
     ENFORCED = "enforced"
 
 
+class L4Protocol(StrEnum):
+    """Protocol of a dedicated L4 Gateway listener.
+
+    Attrs:
+        TCP: Plain TCP listener, served with a TCPRoute.
+        TLS_TERMINATE: TLS listener terminating TLS at the gateway, served with a TCPRoute.
+        UDP: UDP listener, served with a UDPRoute.
+    """
+
+    TCP = "tcp"
+    TLS_TERMINATE = "tls-terminate"
+    UDP = "udp"
+
+
+@dataclass
+class GatewayRouteL4Listener:
+    """A dedicated Gateway listener requested by a requirer for a TCP/TLS/UDP service.
+
+    The provider creates a listener named ``{protocol}-{port}`` on the Gateway and
+    reports it back in the provider data. The requirer then attaches its own TCPRoute
+    or UDPRoute to that listener, using the name as ``sectionName``.
+
+    Attributes:
+        protocol: Listener protocol.
+        port: Gateway listener port.
+        hostname: Hostname of the certificate served by a ``tls-terminate`` listener.
+            Required for ``tls-terminate``, ignored for the other protocols.
+    """
+
+    protocol: L4Protocol
+    port: int = Field(ge=1, le=65535)
+    hostname: Annotated[str, BeforeValidator(valid_fqdn)] | None = None
+
+    def __post_init__(self) -> None:
+        """Validate cross-field constraints.
+
+        Raises:
+            ValueError: When a tls-terminate listener has no hostname.
+        """
+        if self.protocol == L4Protocol.TLS_TERMINATE and not self.hostname:
+            raise ValueError("hostname is required for tls-terminate listeners")
+
+    @property
+    def name(self) -> str:
+        """Name of the Gateway listener, also used as the route ``sectionName``."""
+        return f"{self.protocol.value}-{self.port}"
+
+
 @dataclass
 class GatewayRouteRequirerAppData:
     """Requirer application databag schema.
 
     The requirer provides hostname information so the provider can
-    configure TLS certificates and DNS records.
+    configure TLS certificates and DNS records, and optionally the dedicated
+    L4 listeners it needs on the Gateway.
 
     Attributes:
         hostname: The hostname for the service.
         additional_hostnames: Additional hostnames for the service.
+        l4_listeners: Dedicated TCP/TLS/UDP listeners requested on the Gateway.
     """
 
     hostname: Annotated[str, BeforeValidator(valid_fqdn)] | None = Field(
@@ -177,6 +234,10 @@ class GatewayRouteRequirerAppData:
     )
     additional_hostnames: list[Annotated[str, BeforeValidator(valid_fqdn)]] = Field(
         description="Additional hostnames for the service.", default_factory=list
+    )
+    l4_listeners: list[GatewayRouteL4Listener] = Field(
+        description="Dedicated TCP/TLS/UDP listeners requested on the Gateway.",
+        default_factory=list,
     )
 
 
@@ -195,6 +256,9 @@ class GatewayRouteProviderAppData:
             configured hostname can reference the gateway by IP.
         hsts_max_age: The max-age value for the Strict-Transport-Security header.
             Set only when HTTPS is enforced; None otherwise.
+        l4_listeners: Names of the requested L4 listeners that exist on the Gateway.
+            A requested listener missing here was rejected, e.g. because the port is
+            already used by another route.
     """
 
     gateway_name: str = Field(description="The name of the Gateway resource.")
@@ -210,6 +274,10 @@ class GatewayRouteProviderAppData:
         description="The max-age for the Strict-Transport-Security header, set only when enforced.",
         default=None,
         ge=0,
+    )
+    l4_listeners: list[str] = Field(
+        description="Names of the requested L4 listeners that exist on the Gateway.",
+        default_factory=list,
     )
 
 
@@ -271,6 +339,7 @@ class GatewayRouteProvider(Object):
         https_mode: HttpsMode,
         gateway_address: str | None = None,
         hsts_max_age: int | None = None,
+        l4_listeners: dict[int, list[str]] | None = None,
     ) -> None:
         """Publish gateway information to requirers with valid data.
 
@@ -283,6 +352,7 @@ class GatewayRouteProvider(Object):
             gateway_address: The gateway LB address, used when no hostname is configured.
             hsts_max_age: The max-age for the Strict-Transport-Security header. Should
                 only be set when HTTPS is enforced; None otherwise.
+            l4_listeners: Names of the accepted L4 listeners, keyed by relation ID.
 
         Raises:
             GatewayRouteInvalidRelationDataError: When publishing fails for any relation.
@@ -299,6 +369,7 @@ class GatewayRouteProvider(Object):
                     https_mode=https_mode,
                     gateway_address=gateway_address,
                     hsts_max_age=hsts_max_age,
+                    l4_listeners=(l4_listeners or {}).get(relation.id, []),
                 )
                 relation.save(app_data, self.charm.app)
             except (ValidationError, RelationDataTypeError):
@@ -343,14 +414,17 @@ class GatewayRouteRequirer(Object):
 
     def publish_requirer_data(
         self,
-        hostname: str,
+        hostname: str | None,
         additional_hostnames: list[str] | None = None,
+        l4_listeners: list[GatewayRouteL4Listener] | None = None,
     ) -> None:
         """Publish hostname data to the provider.
 
         Args:
-            hostname: The hostname for the service.
+            hostname: The hostname for the service, None for a requirer that only needs
+                L4 listeners.
             additional_hostnames: Additional hostnames for the service.
+            l4_listeners: Dedicated TCP/TLS/UDP listeners to request on the Gateway.
 
         Raises:
             GatewayRouteInvalidRelationDataError: When data validation fails.
@@ -362,6 +436,7 @@ class GatewayRouteRequirer(Object):
             app_data = GatewayRouteRequirerAppData(
                 hostname=hostname,
                 additional_hostnames=additional_hostnames or [],
+                l4_listeners=l4_listeners or [],
             )
             relation.save(app_data, self.charm.app)
         except (ValidationError, RelationDataTypeError) as exc:

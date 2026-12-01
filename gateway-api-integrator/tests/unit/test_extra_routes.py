@@ -8,6 +8,11 @@ from unittest.mock import MagicMock
 
 import httpx2 as httpx
 import pytest
+from charms.gateway_api_integrator.v1.gateway_route import (
+    GatewayRouteL4Listener,
+    GatewayRouteRequirerAppData,
+    L4Protocol,
+)
 from lightkube.core.exceptions import ApiError
 
 from resource_manager import extra_route
@@ -24,6 +29,7 @@ from state.extra_routes import (
     parse_external_ips,
     parse_extra_routes,
 )
+from state.l4_listeners import RelationL4Listener, select_relation_l4_listeners
 
 HTTP_ROUTE = {
     "name": "ui",
@@ -161,7 +167,7 @@ def test_l4_route_spec():
     assert spec["rules"] == [{"backendRefs": [{"name": "emqx", "port": 14567}]}]
 
 
-def _gateway_definition(routes, secrets, ips=()):
+def _gateway_definition(routes, secrets, ips=(), relation_listeners=()):
     definition = object.__new__(GatewayResourceDefinition)
     definition.gateway_name = "gw"
     definition.gateway_class_name = "envoy"
@@ -169,6 +175,7 @@ def _gateway_definition(routes, secrets, ips=()):
     definition.tls_hostname_secrets = secrets
     definition.extra_routes = routes
     definition.external_ips = ips
+    definition.relation_l4_listeners = relation_listeners
     return definition
 
 
@@ -200,6 +207,90 @@ def test_gateway_spec_tls_listener_waits_for_secret():
 
     assert all(listener["name"] != "tls-terminate-8883" for listener in spec["listeners"])
     assert "addresses" not in spec
+
+
+def _requested(*listeners: GatewayRouteL4Listener) -> GatewayRouteRequirerAppData:
+    return GatewayRouteRequirerAppData(l4_listeners=list(listeners))
+
+
+def test_relation_l4_listeners_in_gateway_spec():
+    """
+    arrange: UDP and tls-terminate listeners requested by a relation, a secret for the hostname.
+    act: build the Gateway spec.
+    assert: both dedicated listeners are served like the ones of extra routes.
+    """
+    listeners = (
+        RelationL4Listener(relation_id=1, protocol=L4Protocol.UDP, port=4433),
+        RelationL4Listener(
+            relation_id=1,
+            protocol=L4Protocol.TLS_TERMINATE,
+            port=8883,
+            hostname="mqtt.example.com",
+        ),
+    )
+    spec = _gateway_definition(
+        (), [("mqtt.example.com", "secret")], relation_listeners=listeners
+    ).gateway_resource_spec
+
+    by_name = {listener["name"]: listener for listener in spec["listeners"]}
+    assert by_name["udp-4433"]["protocol"] == "UDP"
+    assert by_name["tls-terminate-8883"]["tls"]["certificateRefs"][0]["name"] == "secret"
+
+
+def test_relation_tls_listener_waits_for_secret():
+    """
+    arrange: a relation-requested tls-terminate listener without a certificate secret yet.
+    act: build the Gateway spec.
+    assert: the listener is omitted.
+    """
+    listener = RelationL4Listener(
+        relation_id=1, protocol=L4Protocol.TLS_TERMINATE, port=8883, hostname="mqtt.example.com"
+    )
+    spec = _gateway_definition((), [], relation_listeners=(listener,)).gateway_resource_spec
+
+    assert all(entry["name"] != "tls-terminate-8883" for entry in spec["listeners"])
+
+
+def test_select_relation_l4_listeners_orders_and_resolves_conflicts():
+    """
+    arrange: relations requesting overlapping ports, and an extra route on UDP 14567.
+    act: select the listeners.
+    assert: extra routes win over relations, the lowest relation ID wins between relations, and
+        TCP and UDP ports are independent.
+    """
+    data = {
+        7: _requested(
+            GatewayRouteL4Listener(protocol=L4Protocol.TCP, port=4433),
+            GatewayRouteL4Listener(protocol=L4Protocol.UDP, port=14567),
+        ),
+        3: _requested(
+            GatewayRouteL4Listener(protocol=L4Protocol.TCP, port=4433),
+            GatewayRouteL4Listener(protocol=L4Protocol.UDP, port=4433),
+        ),
+    }
+
+    accepted = select_relation_l4_listeners(data, _routes(QUIC_ROUTE))
+
+    assert [(item.relation_id, item.name) for item in accepted] == [
+        (3, "tcp-4433"),
+        (3, "udp-4433"),
+    ]
+
+
+def test_select_relation_l4_listeners_rejects_http_ports():
+    """
+    arrange: a relation requesting TCP 443 and UDP 443.
+    act: select the listeners.
+    assert: TCP 443 is reserved for HTTPS, UDP 443 is allowed.
+    """
+    data = {
+        1: _requested(
+            GatewayRouteL4Listener(protocol=L4Protocol.TCP, port=443),
+            GatewayRouteL4Listener(protocol=L4Protocol.UDP, port=443),
+        )
+    }
+
+    assert [item.name for item in select_relation_l4_listeners(data, ())] == ["udp-443"]
 
 
 def _not_found_error() -> ApiError:

@@ -7,6 +7,10 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Each revision is versioned by the date of the revision.
 
+## 2026-12-01
+
+- Extended the `gateway-route` v1 library (LIBPATCH 4) so requirers can request dedicated TCP, TLS-terminated and UDP listeners with `l4_listeners`, and read the accepted ones back from the provider data. The new fields are optional, so existing requirers and providers keep working.
+
 ## 2026-11-25
 
 - Added the `tls-secret-name` option to serve every HTTPS and TLS listener from an existing Kubernetes TLS secret instead of the `certificates` relation.

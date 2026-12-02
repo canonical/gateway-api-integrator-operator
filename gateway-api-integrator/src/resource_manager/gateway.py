@@ -8,6 +8,7 @@ import logging
 import time
 import typing
 
+from charms.gateway_api_integrator.v1.gateway_route import L4Protocol
 from lightkube import Client
 from lightkube.core.client import LabelSelector
 from lightkube.generic_resource import GenericNamespacedResource, create_namespaced_resource
@@ -17,7 +18,9 @@ from lightkube.types import PatchType
 from state.base import ResourceDefinition
 from state.charm_state import CharmState
 from state.exception import InvalidGatewayAddressError
+from state.extra_routes import ExtraRoute
 from state.gateway import GatewayResourceInformation
+from state.l4_listeners import RelationL4Listener
 from state.tls import TLSInformation
 
 from .permission import map_k8s_auth_exception
@@ -76,12 +79,18 @@ class GatewayResourceDefinition(ResourceDefinition):
         gateway_class_name: The configured gateway class.
         hostnames: Set of hostnames managed in the active mode.
         tls_hostname_secrets: List of (hostname, secret_name) pairs for HTTPS listeners.
+        extra_routes: Routes configured with the extra-routes option.
+        external_ips: Addresses requested for the Gateway.
+        relation_l4_listeners: Dedicated L4 listeners requested over gateway-route relations.
     """
 
     gateway_name: str
     gateway_class_name: str
     hostnames: set[str]
     tls_hostname_secrets: list[tuple[str, str]]
+    extra_routes: tuple[ExtraRoute, ...]
+    external_ips: tuple[str, ...]
+    relation_l4_listeners: tuple[RelationL4Listener, ...]
 
     def __init__(
         self,
@@ -99,7 +108,7 @@ class GatewayResourceDefinition(ResourceDefinition):
         super().__init__(gateway_resource_information, charm_state)
         tls_hostname_secrets = (
             [
-                (hostname, f"{tls_information.secret_resource_name_prefix}-{hostname}")
+                (hostname, tls_information.secret_name(hostname))
                 for hostname in tls_information.hostnames
             ]
             if tls_information
@@ -146,6 +155,52 @@ class GatewayResourceDefinition(ResourceDefinition):
         return listeners
 
     @property
+    def gateway_resource_l4_listener_specs(self) -> list[dict[str, typing.Any]]:
+        """Return the dedicated listeners of the L4 extra routes and relation requests.
+
+        A tls-terminate listener is skipped until a certificate secret is available for its
+        hostname.
+        """
+        secrets = dict(self.tls_hostname_secrets)
+        requests: list[tuple[str, L4Protocol, int, str | None]] = [
+            (
+                route.listener_name,
+                L4Protocol(route.protocol.value),
+                typing.cast(int, route.port),
+                route.hostnames[0] if route.hostnames else None,
+            )
+            for route in self.extra_routes
+            if route.is_l4
+        ]
+        requests.extend(
+            (listener.name, listener.protocol, listener.port, listener.hostname)
+            for listener in self.relation_l4_listeners
+        )
+
+        listeners: list[dict[str, typing.Any]] = []
+        for name, protocol, port, hostname in requests:
+            listener: dict[str, typing.Any] = {
+                "name": name,
+                "port": port,
+                "allowedRoutes": {"namespaces": {"from": "All"}},
+            }
+            if protocol == L4Protocol.TCP:
+                listener["protocol"] = "TCP"
+            elif protocol == L4Protocol.UDP:
+                listener["protocol"] = "UDP"
+            else:
+                secret_name = secrets.get(hostname) if hostname else None
+                if secret_name is None:
+                    continue
+                listener["protocol"] = "TLS"
+                listener["tls"] = {
+                    "mode": "Terminate",
+                    "certificateRefs": [{"kind": "Secret", "name": secret_name}],
+                }
+            listeners.append(listener)
+        return listeners
+
+    @property
     def gateway_resource_spec(self) -> dict:
         """Return the gateway resource spec with HTTP and per-hostname HTTPS listeners.
 
@@ -167,10 +222,14 @@ class GatewayResourceDefinition(ResourceDefinition):
                 # hostname is a DNS name
                 listener["hostname"] = hostname
             listeners.append(listener)
-        return {
+        listeners.extend(self.gateway_resource_l4_listener_specs)
+        spec: dict[str, typing.Any] = {
             "gatewayClassName": self.gateway_class_name,
             "listeners": listeners,
         }
+        if self.external_ips:
+            spec["addresses"] = [{"type": "IPAddress", "value": ip} for ip in self.external_ips]
+        return spec
 
 
 class GatewayResourceManager(ResourceManager[GenericNamespacedResource]):

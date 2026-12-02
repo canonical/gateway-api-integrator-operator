@@ -298,6 +298,52 @@ def test_gateway_route(
     assert "https_mode" in gw_route_rel.local_app_data
 
 
+def test_gateway_route_l4_listeners_accepted_and_published(
+    base_state: dict,
+    certificates_relation: testing.Relation,
+) -> None:
+    """
+    arrange: A gateway-route relation without hostname requesting a UDP and a tls-terminate
+        listener, and an extra route already using UDP 14567.
+    act: Run reconcile via the relation_changed event.
+    assert: Only the non-conflicting listeners are published back to the requirer.
+    """
+    base_state["config"]["external-hostname"] = ""
+    base_state["config"]["extra-routes"] = json.dumps(
+        [
+            {
+                "name": "quic",
+                "protocol": "udp",
+                "port": 14567,
+                "service": "emqx",
+                "service_port": 14567,
+            }
+        ]
+    )
+    relation = testing.Relation(
+        endpoint="gateway-route",
+        interface="gateway-route",
+        remote_app_data={
+            "l4_listeners": json.dumps(
+                [
+                    {"protocol": "udp", "port": 4433},
+                    {"protocol": "udp", "port": 14567},
+                    {"protocol": "tls-terminate", "port": 8883, "hostname": "mqtt.example.com"},
+                ]
+            )
+        },
+    )
+    ctx = testing.Context(GatewayAPICharm)
+    base_state["relations"].extend([relation, certificates_relation])
+    state = ctx.run(ctx.on.relation_changed(relation), testing.State(**base_state))
+
+    published = next(rel for rel in state.relations if rel.endpoint == "gateway-route")
+    assert json.loads(published.local_app_data["l4_listeners"]) == [
+        "udp-4433",
+        "tls-terminate-8883",
+    ]
+
+
 def test_gateway_route_multiple_relations_publish_multiple_dns_records(
     base_state: dict,
     gateway_route_relation: testing.Relation,

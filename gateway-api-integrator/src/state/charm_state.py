@@ -20,6 +20,8 @@ from pydantic.dataclasses import dataclass
 from resource_manager.permission import map_k8s_auth_exception
 
 from .exception import CharmStateValidationBaseError
+from .extra_routes import ExtraRoute, parse_external_ips, parse_extra_routes
+from .l4_listeners import RelationL4Listener, select_relation_l4_listeners
 
 TLS_CERTIFICATES_INTEGRATION = "certificates"
 
@@ -83,8 +85,13 @@ class CharmState:
         requires_ip_certificate: Whether an IP SAN certificate is required. This
             is true only when certificates are integrated, proxy mode is
             gateway-route, and at least one relation provides no hostname.
-        hostnames: Set of hostnames managed in the active mode. In ingress mode,
-            at most one hostname is allowed.
+        extra_routes: Routes statically configured with the extra-routes option.
+        external_ips: Addresses requested for the Gateway with the external-ips option.
+        relation_l4_listeners: Dedicated L4 listeners requested by gateway-route requirers and
+            accepted for the Gateway.
+        hostnames: Set of hostnames managed in the active mode, including the hostnames
+            of extra routes and L4 listeners. In ingress mode, at most one hostname is allowed besides
+            those of extra routes.
         csr_subject_attributes: Parsed optional CSR subject attributes from config.
     """
 
@@ -93,6 +100,9 @@ class CharmState:
     proxy_mode: ProxyMode = Field()
     requires_ip_certificate: bool = Field()
     hsts_max_age: int = Field(ge=0)
+    extra_routes: tuple[ExtraRoute, ...] = Field(default_factory=tuple)
+    external_ips: tuple[str, ...] = Field(default_factory=tuple)
+    relation_l4_listeners: tuple[RelationL4Listener, ...] = Field(default_factory=tuple)
     hostnames: set[
         typing.Annotated[
             str,
@@ -106,8 +116,14 @@ class CharmState:
     def validate_ingress_hostnames_count(
         cls, hostnames: set[str], info: ValidationInfo
     ) -> set[str]:
-        """Ingress mode supports at most one hostname."""
-        if info.data.get("proxy_mode") == ProxyMode.INGRESS and len(hostnames) > 1:
+        """Ingress mode supports at most one hostname besides those of extra routes."""
+        extra_hostnames = {
+            hostname for route in info.data.get("extra_routes", ()) for hostname in route.hostnames
+        }
+        if (
+            info.data.get("proxy_mode") == ProxyMode.INGRESS
+            and len(hostnames - extra_hostnames) > 1
+        ):
             raise ValueError("The charm supports at most one hostname when related via ingress.")
         return hostnames
 
@@ -163,7 +179,8 @@ class CharmState:
             )
 
         enforce_https = typing.cast(bool, charm.config.get("enforce-https", True))
-        has_tls = charm.model.get_relation(TLS_CERTIFICATES_INTEGRATION) is not None
+        has_tls_relation = charm.model.get_relation(TLS_CERTIFICATES_INTEGRATION) is not None
+        has_tls = has_tls_relation or bool(str(charm.config.get("tls-secret-name") or "").strip())
         if enforce_https and not has_tls:
             raise InvalidCharmConfigError(
                 "Certificates relation is required when enforce-https is enabled."
@@ -181,7 +198,7 @@ class CharmState:
             raise InvalidCharmConfigError('invalid "csr-subject-attributes" value; see logs.')
 
         requires_ip_certificate = cls._requires_ip_certificate(
-            proxy_mode == ProxyMode.GATEWAY_ROUTE, has_tls, gateway_route_provider
+            proxy_mode == ProxyMode.GATEWAY_ROUTE, has_tls_relation, gateway_route_provider
         )
 
         if proxy_mode == ProxyMode.INGRESS:
@@ -191,6 +208,20 @@ class CharmState:
         else:
             hostnames = set()
 
+        extra_routes = parse_extra_routes(
+            typing.cast(str | None, charm.config.get("extra-routes"))
+        )
+        external_ips = parse_external_ips(
+            typing.cast(str | None, charm.config.get("external-ips"))
+        )
+        relation_l4_listeners = (
+            select_relation_l4_listeners(gateway_route_provider.get_requirer_data(), extra_routes)
+            if proxy_mode == ProxyMode.GATEWAY_ROUTE
+            else ()
+        )
+        hostnames |= {hostname for route in extra_routes for hostname in route.hostnames}
+        hostnames |= {listener.hostname for listener in relation_l4_listeners if listener.hostname}
+
         try:
             return CharmState(
                 gateway_class_name=gateway_class_name,
@@ -198,6 +229,9 @@ class CharmState:
                 hsts_max_age=typing.cast(int, charm.config.get("hsts-max-age")),
                 proxy_mode=proxy_mode,
                 requires_ip_certificate=requires_ip_certificate,
+                extra_routes=extra_routes,
+                external_ips=external_ips,
+                relation_l4_listeners=relation_l4_listeners,
                 hostnames=hostnames,
                 csr_subject_attributes=csr_subject_attributes,
             )
@@ -231,12 +265,16 @@ class CharmState:
         has_tls: bool,
         gateway_route_provider: GatewayRouteProvider,
     ) -> bool:
-        """Whether any gateway-route relation provides no hostname / additional hostnames."""
+        """Whether any gateway-route relation provides no hostname / additional hostnames.
+
+        Relations requesting only L4 listeners are served by the listeners and don't need one.
+        """
         if not has_tls or not gateway_route_active:
             return False
         requirer_data = gateway_route_provider.get_requirer_data()
         return any(
-            not data.hostname and not data.additional_hostnames for data in requirer_data.values()
+            not data.hostname and not data.additional_hostnames and not data.l4_listeners
+            for data in requirer_data.values()
         )
 
     @staticmethod

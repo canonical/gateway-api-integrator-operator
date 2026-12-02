@@ -9,7 +9,7 @@ Each revision is versioned by the date of the revision.
 
 ## 2026-12-01
 
-- Extended the `gateway-route` v1 library (LIBPATCH 4) so requirers can request dedicated TCP, TLS-terminated and UDP listeners with `l4_listeners`, and read the accepted ones back from the provider data. The new fields are optional, so existing requirers and providers keep working.
+- Extended the `gateway-route` v1 library (LIBPATCH 4) so charms that request ingress can ask for dedicated TCP, TLS-terminated and UDP listeners with `l4_listeners`, and read the accepted ones back from the provider data. The new fields are optional, so existing charms and providers keep working.
 
 ## 2026-11-25
 

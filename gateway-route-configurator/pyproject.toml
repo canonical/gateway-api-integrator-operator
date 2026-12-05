@@ -17,7 +17,7 @@ dependencies = [
   "cryptography==50.0.2",
   "jsonschema==4.26.0",
   "lightkube==1.0.2",
-  "ops[testing]==3.10.0",
+  "ops[testing]==3.10.1",
   "pydantic==2.14.4",
   "pytest>=9.0.1",
   "rpds-py==0.30.0",

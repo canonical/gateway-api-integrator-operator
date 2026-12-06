@@ -33,4 +33,6 @@ sphinx-llm==1.0.0
 sphinxcontrib-mermaid==2.1.1
 
 # Vale dependencies
+# rst2html was removed from PyPI (no versions available upstream); it is not
+# otherwise used by the docs tooling in this repository, so it is omitted here.
 vale==3.22.0.0

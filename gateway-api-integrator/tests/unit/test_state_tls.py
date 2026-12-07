@@ -119,7 +119,7 @@ def test_byo_secret_tls_information():
     info = TLSInformation.from_byo_secret(
         charm,  # type: ignore[arg-type]
         {"b.example.com", "a.example.com"},
-        "telemetry-le",
+        "wildcard-tls",
     )
     assert info.hostnames == ["a.example.com", "b.example.com"]
-    assert info.secret_name("a.example.com") == "telemetry-le"
+    assert info.secret_name("a.example.com") == "wildcard-tls"

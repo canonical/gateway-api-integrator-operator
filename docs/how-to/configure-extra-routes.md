@@ -75,8 +75,8 @@ Let's Encrypt certificates issued by certbot, create a `kubernetes.io/tls` secre
 and reference it with the `tls-secret-name` option:
 
 ```bash
-kubectl -n <model> create secret tls telemetry-le --cert=fullchain.pem --key=privkey.pem
-juju config gateway-api-integrator tls-secret-name=telemetry-le
+kubectl -n <model> create secret tls wildcard-tls --cert=fullchain.pem --key=privkey.pem
+juju config gateway-api-integrator tls-secret-name=wildcard-tls
 ```
 
 The secret must cover all hostnames and is not modified by the charm. Refresh it from the

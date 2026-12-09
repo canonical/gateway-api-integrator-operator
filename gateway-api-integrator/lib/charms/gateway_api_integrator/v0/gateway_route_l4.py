@@ -191,17 +191,17 @@ class GatewayRouteL4ProviderAppData:
     Attributes:
         gateway_name: The name of the Gateway resource.
         gateway_model: The Juju model (K8s namespace) of the Gateway resource.
-        gateway_address: The Gateway address clients connect to, when known.
         accepted: Whether the listener and the route were created for this relation.
+        gateway_address: The Gateway address clients connect to, when known.
         message: Why the request was rejected, set only when ``accepted`` is false.
     """
 
     gateway_name: str = Field(description="The name of the Gateway resource.")
     gateway_model: str = Field(description="The Juju model of the Gateway resource.")
+    accepted: bool = Field(description="Whether the request was accepted.")
     gateway_address: str | None = Field(
         default=None, description="The Gateway address clients connect to."
     )
-    accepted: bool = Field(description="Whether the request was accepted.")
     message: str | None = Field(default=None, description="Why the request was rejected.")
 
 

@@ -9,6 +9,11 @@ import typing
 from enum import StrEnum
 
 import ops
+from charms.gateway_api_integrator.v0.gateway_route_l4 import (
+    GatewayRouteL4Provider,
+    GatewayRouteL4Request,
+    L4Protocol,
+)
 from charms.gateway_api_integrator.v1.gateway_route import (
     GatewayRouteProvider,
     valid_fqdn,
@@ -21,7 +26,7 @@ from resource_manager.permission import map_k8s_auth_exception
 
 from .exception import CharmStateValidationBaseError
 from .extra_routes import ExtraRoute, parse_external_ips, parse_extra_routes
-from .l4_listeners import RelationL4Listener, select_relation_l4_listeners
+from .l4_relations import select_relation_routes
 
 TLS_CERTIFICATES_INTEGRATION = "certificates"
 
@@ -87,11 +92,11 @@ class CharmState:
             gateway-route, and at least one relation provides no hostname.
         extra_routes: Routes statically configured with the extra-routes option.
         external_ips: Addresses requested for the Gateway with the external-ips option.
-        relation_l4_listeners: Dedicated L4 listeners requested by gateway-route requirers and
-            accepted for the Gateway.
+        l4_rejections: Reason of the rejection of gateway-route-tcp and gateway-route-udp requests,
+            keyed by relation ID.
         hostnames: Set of hostnames managed in the active mode, including the hostnames
-            of extra routes and L4 listeners. In ingress mode, at most one hostname is allowed besides
-            those of extra routes.
+            of extra routes and L4 relation requests. In ingress mode, at most one hostname is
+            allowed besides those of extra routes.
         csr_subject_attributes: Parsed optional CSR subject attributes from config.
     """
 
@@ -102,7 +107,7 @@ class CharmState:
     hsts_max_age: int = Field(ge=0)
     extra_routes: tuple[ExtraRoute, ...] = Field(default_factory=tuple)
     external_ips: tuple[str, ...] = Field(default_factory=tuple)
-    relation_l4_listeners: tuple[RelationL4Listener, ...] = Field(default_factory=tuple)
+    l4_rejections: dict[int, str] = Field(default_factory=dict)
     hostnames: set[
         typing.Annotated[
             str,
@@ -135,6 +140,7 @@ class CharmState:
         available_gateway_classes: list[str],
         ingress_provider: IngressPerAppProvider,
         gateway_route_provider: GatewayRouteProvider,
+        l4_providers: typing.Sequence[GatewayRouteL4Provider] = (),
     ) -> "CharmState":
         """Create a CharmState class from a charm instance.
 
@@ -143,6 +149,7 @@ class CharmState:
             available_gateway_classes: List of available gateway classes in the cluster.
             ingress_provider: The ingress per app provider instance.
             gateway_route_provider: The gateway route provider instance.
+            l4_providers: The gateway-route-tcp and gateway-route-udp provider instances.
 
         Raises:
             InvalidCharmConfigError: When the charm's config is invalid.
@@ -214,13 +221,12 @@ class CharmState:
         external_ips = parse_external_ips(
             typing.cast(str | None, charm.config.get("external-ips"))
         )
-        relation_l4_listeners = (
-            select_relation_l4_listeners(gateway_route_provider.get_requirer_data(), extra_routes)
-            if proxy_mode == ProxyMode.GATEWAY_ROUTE
-            else ()
-        )
+        l4_requests: dict[L4Protocol, list[GatewayRouteL4Request]] = {
+            provider.protocol: provider.get_requests() for provider in l4_providers
+        }
+        relation_routes = select_relation_routes(l4_requests, extra_routes)
+        extra_routes = extra_routes + relation_routes.routes
         hostnames |= {hostname for route in extra_routes for hostname in route.hostnames}
-        hostnames |= {listener.hostname for listener in relation_l4_listeners if listener.hostname}
 
         try:
             return CharmState(
@@ -231,7 +237,7 @@ class CharmState:
                 requires_ip_certificate=requires_ip_certificate,
                 extra_routes=extra_routes,
                 external_ips=external_ips,
-                relation_l4_listeners=relation_l4_listeners,
+                l4_rejections=relation_routes.rejections,
                 hostnames=hostnames,
                 csr_subject_attributes=csr_subject_attributes,
             )
@@ -265,16 +271,12 @@ class CharmState:
         has_tls: bool,
         gateway_route_provider: GatewayRouteProvider,
     ) -> bool:
-        """Whether any gateway-route relation provides no hostname / additional hostnames.
-
-        Relations requesting only L4 listeners are served by the listeners and don't need one.
-        """
+        """Whether any gateway-route relation provides no hostname / additional hostnames."""
         if not has_tls or not gateway_route_active:
             return False
         requirer_data = gateway_route_provider.get_requirer_data()
         return any(
-            not data.hostname and not data.additional_hostnames and not data.l4_listeners
-            for data in requirer_data.values()
+            not data.hostname and not data.additional_hostnames for data in requirer_data.values()
         )
 
     @staticmethod

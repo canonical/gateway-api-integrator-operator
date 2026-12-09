@@ -231,7 +231,6 @@ def _make_gw_def(
     obj.tls_hostname_secrets = tls_pairs
     obj.extra_routes = ()
     obj.external_ips = ()
-    obj.relation_l4_listeners = ()
     return obj
 
 

@@ -21,6 +21,12 @@ from charms.dns_integrator.v0.dns_record import (
     DNSRecordRequires,
     RecordRequest,
 )
+from charms.gateway_api_integrator.v0.gateway_route_l4 import (
+    GATEWAY_ROUTE_TCP_RELATION_NAME,
+    GATEWAY_ROUTE_UDP_RELATION_NAME,
+    GatewayRouteL4Provider,
+    L4Protocol,
+)
 from charms.gateway_api_integrator.v1.gateway_route import (
     GatewayRouteProvider,
     HttpsMode,
@@ -100,6 +106,10 @@ class GatewayAPICharm(CharmBase):
         self._ingress_provider = IngressPerAppProvider(charm=self, relation_name=INGRESS_RELATION)
         self.dns_record_requirer = DNSRecordRequires(self)
         self._gateway_route_provider = GatewayRouteProvider(self, GATEWAY_ROUTE_RELATION)
+        self._l4_providers = (
+            GatewayRouteL4Provider(self, GATEWAY_ROUTE_TCP_RELATION_NAME, L4Protocol.TCP),
+            GatewayRouteL4Provider(self, GATEWAY_ROUTE_UDP_RELATION_NAME, L4Protocol.UDP),
+        )
 
         self.certificates = TLSCertificatesRequiresV4(
             charm=self,
@@ -112,6 +122,10 @@ class GatewayAPICharm(CharmBase):
                 self._ingress_provider.on.data_removed,
                 self.on[GATEWAY_ROUTE_RELATION].relation_joined,
                 self.on[GATEWAY_ROUTE_RELATION].relation_changed,
+                *(
+                    self.on[provider.relation_name].relation_changed
+                    for provider in self._l4_providers
+                ),
             ],
         )
 
@@ -142,6 +156,13 @@ class GatewayAPICharm(CharmBase):
         self.framework.observe(
             self.on[GATEWAY_ROUTE_RELATION].relation_broken, self._on_gateway_route_broken
         )
+        for provider in self._l4_providers:
+            self.framework.observe(
+                self.on[provider.relation_name].relation_changed, self._on_l4_relation_event
+            )
+            self.framework.observe(
+                self.on[provider.relation_name].relation_broken, self._on_l4_relation_event
+            )
         self.framework.observe(
             self.on.dns_record_relation_created, self._on_dns_record_relation_created
         )
@@ -165,6 +186,7 @@ class GatewayAPICharm(CharmBase):
                 self.available_gateway_classes(),
                 self._ingress_provider,
                 self._gateway_route_provider,
+                self._l4_providers,
             )
             subject_attributes = charm_state.csr_subject_attributes
 
@@ -323,6 +345,11 @@ class GatewayAPICharm(CharmBase):
         self._reconcile()
 
     @validate_config_and_integration(defer=False)
+    def _on_l4_relation_event(self, _: typing.Any) -> None:
+        """Handle the gateway-route-tcp and gateway-route-udp relation events."""
+        self._reconcile()
+
+    @validate_config_and_integration(defer=False)
     def _on_dns_record_relation_created(self, _: RelationCreatedEvent) -> None:
         """Handle the DNS record relation created event."""
         self._reconcile()
@@ -395,6 +422,7 @@ class GatewayAPICharm(CharmBase):
             self.available_gateway_classes(),
             self._ingress_provider,
             self._gateway_route_provider,
+            self._l4_providers,
         )
 
         byo_secret_name = str(self.config.get("tls-secret-name") or "").strip()
@@ -455,6 +483,9 @@ class GatewayAPICharm(CharmBase):
 
         extra_routes_error = self._reconcile_extra_routes(
             client, charm_state, gateway_resource_information, tls_information
+        )
+        self._publish_l4_provider_data(
+            charm_state, gateway_resource_information, gateway_resource_manager
         )
 
         self._set_status_gateway_address(
@@ -529,18 +560,38 @@ class GatewayAPICharm(CharmBase):
         if gateway_address is None:
             return
 
-        accepted_listeners: dict[int, list[str]] = {}
-        for listener in charm_state.relation_l4_listeners:
-            accepted_listeners.setdefault(listener.relation_id, []).append(listener.name)
-
         self._gateway_route_provider.publish_provider_data(
             gateway_name=gateway_resource_information.gateway_name,
             gateway_model=self.model.name,
             https_mode=https_mode,
             gateway_address=gateway_address,
             hsts_max_age=(charm_state.hsts_max_age if https_mode == HttpsMode.ENFORCED else None),
-            l4_listeners=accepted_listeners,
         )
+
+    def _publish_l4_provider_data(
+        self,
+        charm_state: CharmState,
+        gateway_resource_information: GatewayResourceInformation,
+        gateway_resource_manager: GatewayResourceManager,
+    ) -> None:
+        """Publish the outcome of the gateway-route-tcp and gateway-route-udp requests.
+
+        The data is published in every proxy mode once the gateway has an address.
+        """
+        if not gateway_resource_manager.current_gateway_resource():
+            return
+        gateway_address = gateway_resource_manager.gateway_address(
+            gateway_resource_information.gateway_name
+        )
+        if gateway_address is None:
+            return
+        for provider in self._l4_providers:
+            provider.publish_provider_data(
+                gateway_name=gateway_resource_information.gateway_name,
+                gateway_model=self.model.name,
+                gateway_address=gateway_address,
+                rejected=charm_state.l4_rejections,
+            )
 
     def _update_dns_record_relation(
         self,

@@ -51,22 +51,28 @@ HTTP hostnames are served on the shared HTTP and HTTPS listeners. They follow th
 `enforce-https` and `hsts-max-age` options like the hostnames of related applications, and are
 published to the `dns-record` relation.
 
-## Request listeners over `gateway-route`
+## Request listeners over `gateway-route-tcp` and `gateway-route-udp`
 
-A related application can also ask for dedicated TCP, TLS or UDP listeners, instead of having
-them configured by hand. The `gateway-route` requirer publishes `l4_listeners` in its
-application databag, for example `ingress-configurator` with its `l4-routes` option. For each
-accepted entry the charm adds a listener named `{protocol}-{port}` to the `Gateway`, requests a
-certificate for the `hostname` of `tls-terminate` entries, and publishes the accepted listener
-names back in its own `l4_listeners`. The requirer then creates the `TCPRoute` or `UDPRoute`
-attached to that listener.
+A related charm can ask for a dedicated TCP or UDP port on the `Gateway`, instead of having it
+configured by hand. The `gateway-route` interface stays HTTP only. Use the
+`gateway-route-tcp` endpoint for TCP and the `gateway-route-udp` endpoint for UDP; a charm can
+use both, for example to serve a TCP and a QUIC endpoint on the same port number.
 
-An entry is rejected, and left out of the published list, when its port is a reserved HTTP(S)
-port, or when a route of the `extra-routes` option or a requirer with a lower relation ID
-already uses the same protocol family and port. Rejected entries are logged.
+The requirer publishes `port` (the port on the `Gateway`) and optionally `backend_port` (the
+port of its Service, defaults to `port`) in its application databag. On a TCP request,
+`hostname` makes the `Gateway` terminate TLS with the certificate of that hostname. The
+requirer must open the backend port on its Service, for example with `set_ports`. See the
+`gateway_route_l4` library for the requirer and provider helpers.
 
-The listeners are created only in `gateway-route` mode. Relations that request only L4 listeners
-do not need a hostname and don't trigger an IP address certificate request.
+For each accepted request the charm adds a listener named `{protocol}-{port}` to the `Gateway`
+and a `TCPRoute` or `UDPRoute` forwarding to the Service named after the requirer application.
+The charm publishes the `Gateway` address and whether the request was accepted, with the reason
+when it was not. The relations work in every proxy mode and do not need a `gateway-route` or
+`gateway` integration.
+
+A request is rejected when its port is reserved for HTTP(S), or when a route of the
+`extra-routes` option or a requirer with a lower relation ID already uses the same protocol
+family and port.
 
 ## Use an existing TLS secret
 

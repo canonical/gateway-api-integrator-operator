@@ -4,6 +4,7 @@
 
 """gateway-api-integrator charm file."""
 
+import ipaddress
 import json
 import logging
 import typing
@@ -19,6 +20,12 @@ from charms.dns_integrator.v0.dns_record import (
     CreateRecordRequestError,
     DNSRecordRequires,
     RecordRequest,
+)
+from charms.gateway_api_integrator.v0.gateway_route_l4 import (
+    GATEWAY_ROUTE_TCP_RELATION_NAME,
+    GATEWAY_ROUTE_UDP_RELATION_NAME,
+    GatewayRouteL4Provider,
+    L4Protocol,
 )
 from charms.gateway_api_integrator.v1.gateway_route import (
     GatewayRouteProvider,
@@ -44,6 +51,7 @@ from ops.main import main
 from ops.model import ActiveStatus, MaintenanceStatus, WaitingStatus
 
 from client import LightKubeInitializationError, get_client
+from resource_manager.extra_route import ExtraRouteResourceManager, L4RouteCRDMissingError
 from resource_manager.gateway import GatewayResourceDefinition, GatewayResourceManager
 from resource_manager.http_route import (
     HTTPRouteResourceDefinition,
@@ -75,6 +83,15 @@ GATEWAY_CLASS_RESOURCE_NAME = "GatewayClass"
 GATEWAY_CLASS_PLURAL = "gatewayclasses"
 
 
+def _is_ip_address(value: str) -> bool:
+    """Check whether a string is an IP address."""
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return True
+
+
 class GatewayAPICharm(CharmBase):
     """The main charm class for the gateway-api-integrator charm."""
 
@@ -89,6 +106,10 @@ class GatewayAPICharm(CharmBase):
         self._ingress_provider = IngressPerAppProvider(charm=self, relation_name=INGRESS_RELATION)
         self.dns_record_requirer = DNSRecordRequires(self)
         self._gateway_route_provider = GatewayRouteProvider(self, GATEWAY_ROUTE_RELATION)
+        self._l4_providers = (
+            GatewayRouteL4Provider(self, GATEWAY_ROUTE_TCP_RELATION_NAME, L4Protocol.TCP),
+            GatewayRouteL4Provider(self, GATEWAY_ROUTE_UDP_RELATION_NAME, L4Protocol.UDP),
+        )
 
         self.certificates = TLSCertificatesRequiresV4(
             charm=self,
@@ -101,6 +122,10 @@ class GatewayAPICharm(CharmBase):
                 self._ingress_provider.on.data_removed,
                 self.on[GATEWAY_ROUTE_RELATION].relation_joined,
                 self.on[GATEWAY_ROUTE_RELATION].relation_changed,
+                *(
+                    self.on[provider.relation_name].relation_changed
+                    for provider in self._l4_providers
+                ),
             ],
         )
 
@@ -131,6 +156,13 @@ class GatewayAPICharm(CharmBase):
         self.framework.observe(
             self.on[GATEWAY_ROUTE_RELATION].relation_broken, self._on_gateway_route_broken
         )
+        for provider in self._l4_providers:
+            self.framework.observe(
+                self.on[provider.relation_name].relation_changed, self._on_l4_relation_event
+            )
+            self.framework.observe(
+                self.on[provider.relation_name].relation_broken, self._on_l4_relation_event
+            )
         self.framework.observe(
             self.on.dns_record_relation_created, self._on_dns_record_relation_created
         )
@@ -154,6 +186,7 @@ class GatewayAPICharm(CharmBase):
                 self.available_gateway_classes(),
                 self._ingress_provider,
                 self._gateway_route_provider,
+                self._l4_providers,
             )
             subject_attributes = charm_state.csr_subject_attributes
 
@@ -312,6 +345,11 @@ class GatewayAPICharm(CharmBase):
         self._reconcile()
 
     @validate_config_and_integration(defer=False)
+    def _on_l4_relation_event(self, _: typing.Any) -> None:
+        """Handle the gateway-route-tcp and gateway-route-udp relation events."""
+        self._reconcile()
+
+    @validate_config_and_integration(defer=False)
     def _on_dns_record_relation_created(self, _: RelationCreatedEvent) -> None:
         """Handle the DNS record relation created event."""
         self._reconcile()
@@ -331,6 +369,34 @@ class GatewayAPICharm(CharmBase):
         if enforce_https:
             return HttpsMode.ENFORCED
         return HttpsMode.ENABLED if has_tls_relation else HttpsMode.DISABLED
+
+    def _get_tls_information(
+        self,
+        charm_state: CharmState,
+        has_tls_relation: bool,
+        byo_secret_name: str,
+        gateway_address: str | None,
+    ) -> tuple[TLSInformation | None, bool]:
+        """Get the TLS information from the pre-existing secret or the certificates relation.
+
+        Returns:
+            The TLS information, None when unavailable, and whether certificates are pending.
+        """
+        if byo_secret_name:
+            hostnames = {host for host in charm_state.hostnames if not _is_ip_address(host)}
+            return TLSInformation.from_byo_secret(self, hostnames, byo_secret_name), False
+        if not has_tls_relation:
+            return None, False
+        try:
+            return (
+                TLSInformation.from_charm(
+                    self, charm_state.hostnames, self.certificates, gateway_address
+                ),
+                False,
+            )
+        except TLSInformationNotReadyError as exc:
+            logger.info("TLS certificates not ready yet: %s", str(exc))
+            return None, True
 
     def _reconcile(self) -> None:
         """Reconcile charm status based on configuration and integrations.
@@ -356,9 +422,13 @@ class GatewayAPICharm(CharmBase):
             self.available_gateway_classes(),
             self._ingress_provider,
             self._gateway_route_provider,
+            self._l4_providers,
         )
 
-        has_tls_relation = self.model.get_relation(TLS_CERT_RELATION) is not None
+        byo_secret_name = str(self.config.get("tls-secret-name") or "").strip()
+        has_tls_relation = self.model.get_relation(TLS_CERT_RELATION) is not None or bool(
+            byo_secret_name
+        )
 
         gateway_resource_information = GatewayResourceInformation.from_charm(self)
         gateway_resource_manager = GatewayResourceManager(
@@ -375,16 +445,9 @@ class GatewayAPICharm(CharmBase):
                 gateway_resource_information.gateway_name
             )
 
-        tls_information = None
-        tls_not_ready = False
-        if has_tls_relation:
-            try:
-                tls_information = TLSInformation.from_charm(
-                    self, charm_state.hostnames, self.certificates, gateway_address
-                )
-            except TLSInformationNotReadyError as exc:
-                logger.info("TLS certificates not ready yet: %s", str(exc))
-                tls_not_ready = True
+        tls_information, tls_not_ready = self._get_tls_information(
+            charm_state, has_tls_relation, byo_secret_name, gateway_address
+        )
 
         self._define_secret_resources(client, tls_information)
 
@@ -418,13 +481,22 @@ class GatewayAPICharm(CharmBase):
                 gateway_resource_manager,
             )
 
+        extra_routes_error = self._reconcile_extra_routes(
+            client, charm_state, gateway_resource_information, tls_information
+        )
+        self._publish_l4_provider_data(
+            charm_state, gateway_resource_information, gateway_resource_manager
+        )
+
         self._set_status_gateway_address(
             gateway_resource_manager,
             gateway_resource_information,
             charm_state.enforce_https,
         )
 
-        if tls_not_ready:
+        if extra_routes_error:
+            self.unit.status = BlockedStatus(extra_routes_error)
+        elif tls_not_ready:
             self.unit.status = WaitingStatus("Waiting for TLS certificates to be issued.")
 
         # Update DNS record relation with the gateway address for all hostnames.
@@ -433,6 +505,37 @@ class GatewayAPICharm(CharmBase):
             gateway_resource_information,
             charm_state.hostnames,
         )
+
+    def _reconcile_extra_routes(
+        self,
+        client: Client,
+        charm_state: CharmState,
+        gateway_resource_information: GatewayResourceInformation,
+        tls_information: TLSInformation | None,
+    ) -> str | None:
+        """Reconcile the routes configured with the extra-routes option.
+
+        Args:
+            client: Initialized lightkube client.
+            charm_state: Charm state.
+            gateway_resource_information: Information needed to create the gateway resource.
+            tls_information: TLS information, None when certificates are not available.
+
+        Returns:
+            An error message when the routes cannot be served by the cluster, None otherwise.
+        """
+        manager = ExtraRouteResourceManager(gateway_resource_information.gateway_name, client)
+        try:
+            manager.reconcile(
+                charm_state.extra_routes,
+                https=tls_information is not None,
+                enforce_https=charm_state.enforce_https,
+                hsts_max_age=charm_state.hsts_max_age if charm_state.enforce_https else None,
+            )
+        except L4RouteCRDMissingError as exc:
+            logger.error("Extra routes cannot be served: %s", exc)
+            return str(exc)
+        return None
 
     def _reconcile_gateway_route(
         self,
@@ -464,6 +567,31 @@ class GatewayAPICharm(CharmBase):
             gateway_address=gateway_address,
             hsts_max_age=(charm_state.hsts_max_age if https_mode == HttpsMode.ENFORCED else None),
         )
+
+    def _publish_l4_provider_data(
+        self,
+        charm_state: CharmState,
+        gateway_resource_information: GatewayResourceInformation,
+        gateway_resource_manager: GatewayResourceManager,
+    ) -> None:
+        """Publish the outcome of the gateway-route-tcp and gateway-route-udp requests.
+
+        The data is published in every proxy mode once the gateway has an address.
+        """
+        if not gateway_resource_manager.current_gateway_resource():
+            return
+        gateway_address = gateway_resource_manager.gateway_address(
+            gateway_resource_information.gateway_name
+        )
+        if gateway_address is None:
+            return
+        for provider in self._l4_providers:
+            provider.publish_provider_data(
+                gateway_name=gateway_resource_information.gateway_name,
+                gateway_model=self.model.name,
+                gateway_address=gateway_address,
+                rejected=charm_state.l4_rejections,
+            )
 
     def _update_dns_record_relation(
         self,
@@ -550,8 +678,9 @@ class GatewayAPICharm(CharmBase):
             client=client,
         )
 
-        if tls_information is None:
-            # Clean up any existing secrets if we're not rendering the HTTPS listener.
+        if tls_information is None or tls_information.byo_secret_name:
+            # Clean up any existing secrets if we're not rendering the HTTPS listener or
+            # if the certificate comes from a secret managed outside of the charm.
             resource_manager.cleanup_resources(exclude=[])
             return
 

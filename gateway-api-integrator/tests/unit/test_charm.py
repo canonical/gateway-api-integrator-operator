@@ -298,6 +298,64 @@ def test_gateway_route(
     assert "https_mode" in gw_route_rel.local_app_data
 
 
+def test_l4_relations_serve_routes_and_publish_outcome(
+    base_state: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    certificates_relation: testing.Relation,
+) -> None:
+    """
+    arrange: No gateway-route relation, an extra route on UDP 14567 and gateway-route-tcp and
+        gateway-route-udp requests for port 4433 and UDP 14567.
+    act: Run reconcile via the relation_changed event.
+    assert: The relation routes are served next to the configured ones, the conflicting request
+        is rejected and the outcome is published in the inactive proxy mode.
+    """
+    base_state["config"]["external-hostname"] = ""
+    base_state["config"]["extra-routes"] = json.dumps(
+        [
+            {
+                "name": "quic",
+                "protocol": "udp",
+                "port": 14567,
+                "service": "emqx",
+                "service_port": 14567,
+            }
+        ]
+    )
+    tcp = testing.Relation(
+        endpoint="gateway-route-tcp",
+        interface="gateway-route-tcp",
+        remote_app_name="tunnel",
+        remote_app_data={"port": json.dumps(4433)},
+    )
+    udp = testing.Relation(
+        endpoint="gateway-route-udp",
+        interface="gateway-route-udp",
+        remote_app_name="tunnel",
+        remote_app_data={"port": json.dumps(4433)},
+    )
+    clash = testing.Relation(
+        endpoint="gateway-route-udp",
+        interface="gateway-route-udp",
+        remote_app_name="other",
+        remote_app_data={"port": json.dumps(14567)},
+    )
+    reconcile = MagicMock()
+    monkeypatch.setattr("charm.ExtraRouteResourceManager.reconcile", reconcile)
+    ctx = testing.Context(GatewayAPICharm)
+    base_state["relations"].extend([tcp, udp, clash, certificates_relation])
+    state = ctx.run(ctx.on.relation_changed(tcp), testing.State(**base_state))
+
+    served = [route.name for route in reconcile.call_args.args[0]]
+    assert served == ["quic", "rel-tunnel-tcp-4433", "rel-tunnel-udp-4433"]
+    out = {rel.id: rel.local_app_data for rel in state.relations}
+    assert json.loads(out[tcp.id]["accepted"]) is True
+    assert json.loads(out[udp.id]["accepted"]) is True
+    assert json.loads(out[clash.id]["accepted"]) is False
+    assert json.loads(out[clash.id]["message"]) == "UDP port 14567 is already in use"
+    assert json.loads(out[tcp.id]["gateway_address"]) == "1.2.3.4"
+
+
 def test_gateway_route_multiple_relations_publish_multiple_dns_records(
     base_state: dict,
     gateway_route_relation: testing.Relation,
